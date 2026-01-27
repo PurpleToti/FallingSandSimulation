@@ -1,0 +1,11 @@
+[package]
+name = "fallingSandSimulation"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+env_logger = "0.11"
+pollster = "0.4"
+winit = { version = "0.30.8", features = ["android-native-activity"] }
+bytemuck = { version = "1.14", features = ["derive"] }
+wgpu = { version = "28.0.0", features = ["wgsl"] }

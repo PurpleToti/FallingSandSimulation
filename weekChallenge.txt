@@ -1,0 +1,4 @@
+This small project was realized as part of the weekly project challenge.
+From 23/01/2026 to 02/02/2026.
+Note : Since a gamejam interrupted the week for 3 days i decided to extend the project
+for some extra time.
