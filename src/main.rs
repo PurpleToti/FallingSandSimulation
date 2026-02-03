@@ -1,13 +1,13 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use wgpu::util::DeviceExt;
 use wgpu::*;
 
 use winit::{
     application::ApplicationHandler,
-    event::WindowEvent,
+    event::{ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    window::{Window, WindowId},
+    window::{Window, WindowButtons, WindowId},
 };
 
 use std::time::Instant;
@@ -24,40 +24,68 @@ struct State {
     blit_screen_infos: Option<BlitScreenInfos>,
 
     timer_infos: TimerInfos,
+
+    brush: Brush,
+}
+
+struct Brush {
+    position: [u32; 2],
+    to_draw: bool,
+    size: f32,
 }
 
 struct TimerInfos {
     last_frame_time: Instant,
     frame_count: u32,
     fps_timer: Instant,
+
+    last_fixed_update_time: Instant,
+    fixed_update_timer: Instant,
 }
 
 struct DrawTextureInfos {
-    texture: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
-    pipeline: wgpu::RenderPipeline,
+    uniforms: ComputeUniforms,
+    texture_1: wgpu::Texture,
+    texture_2: wgpu::Texture,
 
-    _uniform_buffer: Buffer,
-    vertex_buffer: Buffer,
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
 }
 
 struct BlitScreenInfos {
-    bind_group: wgpu::BindGroup,
-    pipeline: wgpu::RenderPipeline,
+    uniform_buffer: Buffer,
 
-    _uniform_buffer: Buffer,
-    _texture_view: wgpu::TextureView,
-    _sampler: wgpu::Sampler,
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-struct Uniforms {
+struct ComputeUniforms {
+    grid_size: [u32; 2],
+    tile_offset: [i32; 2],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct BlitUniforms {
     screen_size: [f32; 2],
 }
 
 const INITIAL_SCREEN_SIZE: [f32; 2] = [800.0, 800.0];
-const GRID_SIZE: [u32; 2] = [800, 800];
+
+const GRID_SIZE: [u32; 2] = [500, 500];
+
+const COMPUTE_SHADER_WORKGROUP_SIZE: [u32; 2] = [8, 8];
+
+const SIMULATION_UPDATE_SPEED: u64 = 1; // millis
+
+const SIMULATION_BLOCK_SIZE: [u32; 2] = [2, 2];
+
+// HELPER FUNCTION
+fn pack_color(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    (a as u32) << 24 | (b as u32) << 16 | (g as u32) << 8 | r as u32
+}
 
 impl State {
     async fn new(window: Arc<Window>) -> State {
@@ -92,6 +120,15 @@ impl State {
                 last_frame_time: Instant::now(),
                 frame_count: 0,
                 fps_timer: Instant::now(),
+
+                last_fixed_update_time: Instant::now(),
+                fixed_update_timer: Instant::now() - Duration::from_millis(SIMULATION_UPDATE_SPEED),
+            },
+
+            brush: Brush {
+                position: [0, 0],
+                to_draw: false,
+                size: 10.0,
             },
         };
 
@@ -126,55 +163,85 @@ impl State {
     fn resize(&mut self, _new_size: winit::dpi::PhysicalSize<u32>) {}
 
     fn setup_draw_pipeline(&mut self) {
-        let vertices: &[f32] = &[100.0, 50.0, 300.0, 50.0, 100.0, 200.0, 300.0, 200.0];
-
-        let vertex_buffer = self.device.create_buffer_init(&util::BufferInitDescriptor {
-            label: Some("Vertex Buffer"),
-            contents: bytemuck::cast_slice(vertices),
-            usage: BufferUsages::VERTEX,
+        let shader = self.device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("Compute Shader"),
+            source: ShaderSource::Wgsl(include_str!("compute.wgsl").into()),
         });
 
-        let shader = self.device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Draw Shader"),
-            source: ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        let uniforms = ComputeUniforms {
+            grid_size: [GRID_SIZE[0], GRID_SIZE[1]],
+            tile_offset: [0, 0],
+        };
+
+        let texture_extent = wgpu::Extent3d {
+            width: GRID_SIZE[0],
+            height: GRID_SIZE[1],
+            depth_or_array_layers: 1,
+        };
+
+        let texture_1 = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Custom Texture 1"),
+            size: texture_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let texture_2 = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Custom Texture 2"),
+            size: texture_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
         });
 
         let bind_group_layout =
             self.device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    entries: &[wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
                         },
-                        count: None,
-                    }],
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::StorageTexture {
+                                access: wgpu::StorageTextureAccess::ReadOnly,
+                                format: wgpu::TextureFormat::R32Uint,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::StorageTexture {
+                                access: wgpu::StorageTextureAccess::WriteOnly,
+                                format: wgpu::TextureFormat::R32Uint,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                            },
+                            count: None,
+                        },
+                    ],
                     label: None,
                 });
-
-        let uniforms = Uniforms {
-            screen_size: [GRID_SIZE[0] as f32, GRID_SIZE[1] as f32],
-        };
-
-        let uniform_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Uniform Draw Buffer"),
-                contents: bytemuck::bytes_of(&uniforms),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-            label: None,
-        });
 
         let pipeline_layout = self
             .device
@@ -186,68 +253,22 @@ impl State {
 
         let pipeline = self
             .device
-            .create_render_pipeline(&RenderPipelineDescriptor {
-                label: None,
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("Grid Compute Pipeline"),
                 layout: Some(&pipeline_layout),
-                vertex: VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[VertexBufferLayout {
-                        array_stride: 8,
-                        step_mode: VertexStepMode::Vertex,
-                        attributes: &[VertexAttribute {
-                            format: VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        }],
-                    }],
-                    compilation_options: PipelineCompilationOptions::default(),
-                },
-                fragment: Some(FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(ColorTargetState {
-                        format: self.surface_format,
-                        blend: Some(BlendState::REPLACE),
-                        write_mask: ColorWrites::ALL,
-                    })],
-                    compilation_options: PipelineCompilationOptions::default(),
-                }),
-                primitive: PrimitiveState {
-                    topology: PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: MultisampleState::default(),
-                multiview_mask: None,
+                module: &shader,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
                 cache: None,
             });
 
-        let texture_extent = wgpu::Extent3d {
-            width: GRID_SIZE[0],
-            height: GRID_SIZE[1],
-            depth_or_array_layers: 1,
-        };
-
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Custom Texture"),
-            size: texture_extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.surface_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-
         let draw_texture_infos = DrawTextureInfos {
-            texture,
+            uniforms,
+            texture_1,
+            texture_2,
 
+            bind_group_layout,
             pipeline,
-            bind_group,
-
-            vertex_buffer,
-            _uniform_buffer: uniform_buffer,
         };
 
         self.draw_texture_infos = Some(draw_texture_infos);
@@ -259,15 +280,8 @@ impl State {
             source: ShaderSource::Wgsl(include_str!("blit.wgsl").into()),
         });
 
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Blit Sampler"),
-            mag_filter: wgpu::FilterMode::Linear, // or Nearest for pixel-perfect
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-
-        let uniforms = Uniforms {
-            screen_size: [GRID_SIZE[0] as f32, GRID_SIZE[1] as f32],
+        let uniforms = BlitUniforms {
+            screen_size: [INITIAL_SCREEN_SIZE[0] as f32, INITIAL_SCREEN_SIZE[1] as f32],
         };
 
         let uniform_buffer = self
@@ -296,45 +310,15 @@ impl State {
                             binding: 1,
                             visibility: wgpu::ShaderStages::FRAGMENT,
                             ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                sample_type: wgpu::TextureSampleType::Uint,
                                 view_dimension: wgpu::TextureViewDimension::D2,
                                 multisampled: false,
                             },
                             count: None,
                         },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                            count: None,
-                        },
                     ],
                     label: None,
                 });
-
-        let draw_texture_infos = self.draw_texture_infos.as_ref().unwrap();
-        let texture_view = draw_texture_infos
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Blit Bind Group"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
 
         let pipeline_layout = self
             .device
@@ -376,18 +360,16 @@ impl State {
             });
 
         let blit_screen_infos = BlitScreenInfos {
-            bind_group,
-            pipeline,
+            uniform_buffer,
 
-            _uniform_buffer: uniform_buffer,
-            _texture_view: texture_view,
-            _sampler: sampler,
+            bind_group_layout,
+            pipeline,
         };
 
         self.blit_screen_infos = Some(blit_screen_infos);
     }
 
-    fn show_render_performance(&mut self) {
+    fn show_performance(&mut self) {
         let now = Instant::now();
         self.timer_infos.last_frame_time = now;
 
@@ -395,42 +377,163 @@ impl State {
 
         // Print FPS every second
         if now.duration_since(self.timer_infos.fps_timer).as_secs() >= 1 {
-            println!("RPS: {}", self.timer_infos.frame_count);
+            println!("UPS: {}", self.timer_infos.frame_count);
             self.timer_infos.frame_count = 0;
             self.timer_infos.fps_timer = now;
         }
     }
 
-    fn render(&mut self) {
-        self.show_render_performance();
+    fn fixed_update(&mut self) {
+        self.timer_infos.last_fixed_update_time = Instant::now();
 
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        // Create the renderpass which will clear the screen.
-        if let Some(extra_draw) = &self.draw_texture_infos {
-            let mut renderpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &extra_draw
-                        .texture
-                        .create_view(&wgpu::TextureViewDescriptor::default()),
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::GREEN),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+        if self
+            .timer_infos
+            .last_fixed_update_time
+            .duration_since(self.timer_infos.fixed_update_timer)
+            .as_millis()
+            >= SIMULATION_UPDATE_SPEED as u128
+        {
+            self.timer_infos.fixed_update_timer = self.timer_infos.last_fixed_update_time;
 
-            renderpass.set_pipeline(&extra_draw.pipeline);
-            renderpass.set_bind_group(0, &extra_draw.bind_group, &[]);
-            renderpass.set_vertex_buffer(0, extra_draw.vertex_buffer.slice(..));
-            renderpass.draw(0..4, 0..1);
+            self.brush_draw();
+
+            self.run_compute_shader();
+
+            self.show_performance();
         }
+    }
+
+    fn to_grid_position(&mut self, x: f32, y: f32) -> (u32, u32) {
+        let x = (x / INITIAL_SCREEN_SIZE[0] as f32 * GRID_SIZE[0] as f32).floor() as u32;
+        let y = (y / INITIAL_SCREEN_SIZE[1] as f32 * GRID_SIZE[1] as f32).floor() as u32;
+        (x, y)
+    }
+
+    fn brush_draw(&mut self) {
+        if self.brush.to_draw {
+            let (x, y) =
+                self.to_grid_position(self.brush.position[0] as f32, self.brush.position[1] as f32);
+            for i in 0..self.brush.size as i32 {
+                for j in 0..self.brush.size as i32 {
+                    let (nx, ny) = (
+                        x as i32 + i - (self.brush.size / 2.0).floor() as i32,
+                        y as i32 + j - (self.brush.size / 2.0).floor() as i32,
+                    );
+                    if (nx >= 0 && nx < GRID_SIZE[0] as i32)
+                        && (ny >= 0 && ny < GRID_SIZE[1] as i32)
+                    {
+                        self.add_sand(nx as u32, ny as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_sand(&mut self, x: u32, y: u32) {
+        if x >= GRID_SIZE[0] || y >= GRID_SIZE[1] {
+            return;
+        }
+
+        if let Some(infos) = &self.draw_texture_infos {
+            self.queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &infos.texture_1,
+                    mip_level: 0,
+                    origin: Origin3d { x, y, z: 0 },
+                    aspect: TextureAspect::All,
+                },
+                bytemuck::cast_slice(&[pack_color(250, 223, 168, 255)]),
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
+    fn run_compute_shader(&mut self) {
+        if let Some(mut extra_draw) = self.draw_texture_infos.take() {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            {
+                let uniform_buffer =
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("Uniform Compute Buffer"),
+                            contents: bytemuck::bytes_of(&extra_draw.uniforms),
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        });
+
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Compute Bind Group"),
+                    layout: &extra_draw.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(
+                                &extra_draw
+                                    .texture_1
+                                    .create_view(&wgpu::TextureViewDescriptor::default()),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(
+                                &extra_draw
+                                    .texture_2
+                                    .create_view(&wgpu::TextureViewDescriptor::default()),
+                            ),
+                        },
+                    ],
+                });
+
+                let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Grid Compute Pass"),
+                    timestamp_writes: None,
+                });
+
+                compute_pass.set_bind_group(0, &bind_group, &[]);
+                compute_pass.set_pipeline(&extra_draw.pipeline);
+
+                compute_pass.dispatch_workgroups(
+                    GRID_SIZE[0].div_ceil(
+                        COMPUTE_SHADER_WORKGROUP_SIZE[0].div_ceil(SIMULATION_BLOCK_SIZE[0]),
+                    ) + 1,
+                    GRID_SIZE[1].div_ceil(
+                        COMPUTE_SHADER_WORKGROUP_SIZE[1].div_ceil(SIMULATION_BLOCK_SIZE[1]),
+                    ) + 1,
+                    1,
+                );
+            }
+            self.queue.submit([encoder.finish()]);
+
+            extra_draw.uniforms.tile_offset[0] = (extra_draw.uniforms.tile_offset[0]
+                - (SIMULATION_BLOCK_SIZE[0] / 2) as i32)
+                % SIMULATION_BLOCK_SIZE[0] as i32;
+            extra_draw.uniforms.tile_offset[1] = (extra_draw.uniforms.tile_offset[1]
+                - (SIMULATION_BLOCK_SIZE[1] / 2) as i32)
+                % SIMULATION_BLOCK_SIZE[1] as i32;
+
+            (extra_draw.texture_1, extra_draw.texture_2) =
+                (extra_draw.texture_2, extra_draw.texture_1);
+
+            self.draw_texture_infos = Some(extra_draw); // PUT IT BACK !!!
+        }
+    }
+
+    fn render(&mut self) {
+        // self.show_render_performance();
+
+        self.fixed_update();
 
         let surface_texture = self
             .surface
@@ -445,7 +548,29 @@ impl State {
                 ..Default::default()
             });
 
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+
         if let Some(extra_blit) = &self.blit_screen_infos {
+            let draw_texture_infos = self.draw_texture_infos.as_ref().unwrap();
+            let texture_view = draw_texture_infos
+                .texture_1
+                .create_view(&wgpu::TextureViewDescriptor::default());
+
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Blit Bind Group"),
+                layout: &extra_blit.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: extra_blit.uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&texture_view),
+                    },
+                ],
+            });
+
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Blit Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -462,7 +587,7 @@ impl State {
             });
 
             render_pass.set_pipeline(&extra_blit.pipeline);
-            render_pass.set_bind_group(0, &extra_blit.bind_group, &[]);
+            render_pass.set_bind_group(0, &bind_group, &[]);
             render_pass.draw(0..3, 0..1);
         }
 
@@ -485,12 +610,13 @@ impl ApplicationHandler for App {
             event_loop
                 .create_window(
                     Window::default_attributes()
-                        .with_resizable(false)
                         .with_title("My App")
                         .with_inner_size(winit::dpi::PhysicalSize::new(
                             INITIAL_SCREEN_SIZE[0],
                             INITIAL_SCREEN_SIZE[1],
-                        )),
+                        ))
+                        .with_resizable(false)
+                        .with_enabled_buttons(WindowButtons::CLOSE),
                 )
                 .unwrap(),
         );
@@ -517,6 +643,29 @@ impl ApplicationHandler for App {
                 // Reconfigures the size of the surface. We do not re-render
                 // here as this event is always followed up by redraw request.
                 state.resize(size);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Left {
+                    match state {
+                        ElementState::Pressed => {
+                            let brush = &mut self.state.as_mut().unwrap().brush;
+                            brush.to_draw = true;
+                        }
+                        ElementState::Released => {
+                            let brush = &mut self.state.as_mut().unwrap().brush;
+                            brush.to_draw = false;
+                        }
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let state = self.state.as_mut().unwrap();
+
+                // Physical pixels (f64 → u32)
+                let x = position.x as u32;
+                let y = position.y as u32;
+
+                state.brush.position = [x, y];
             }
             _ => (),
         }
